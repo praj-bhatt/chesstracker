@@ -75,5 +75,53 @@ class BlockedFetchTests(unittest.TestCase):
         self.assertEqual(self._run_main_with(RatingFetchError("field missing"), 0.5), 1)
 
 
+class ScraperApiTests(unittest.TestCase):
+    def _resp(self, status, payload=None, text=""):
+        from unittest import mock
+        r = mock.Mock()
+        r.status_code = status
+        r.text = text
+        if payload is None:
+            import requests
+            r.json.side_effect = requests.exceptions.JSONDecodeError("x", "y", 0)
+        else:
+            r.json.return_value = payload
+        return r
+
+    def _fetch_with(self, responses):
+        from unittest import mock
+        from scripts import update_tracker as t
+        session = mock.MagicMock()
+        session.__enter__.return_value.get.side_effect = responses
+        with mock.patch.object(t, "create_http_session", return_value=session), \
+                mock.patch.dict("os.environ", {"SCRAPERAPI_KEY": "k"}):
+            return t.fetch_current_rating("praj-bhatt"), session.__enter__.return_value.get
+
+    def test_standard_pool_success(self):
+        (rating, _), get = self._fetch_with([self._resp(200, {"statsInfo": {"stats": {"rating": 1347}}})])
+        self.assertEqual(rating, 1347)
+        self.assertEqual(get.call_count, 1)
+
+    def test_falls_back_to_premium_pool(self):
+        (rating, _), get = self._fetch_with([
+            self._resp(500),
+            self._resp(200, {"statsInfo": {"stats": {"rating": 1350}}}),
+        ])
+        self.assertEqual(rating, 1350)
+        self.assertEqual(get.call_args.kwargs["params"]["premium"], "true")
+
+    def test_both_pools_blocked_is_soft_block(self):
+        from scripts.update_tracker import RatingBlockedError
+        with self.assertRaises(RatingBlockedError) as ctx:
+            self._fetch_with([self._resp(500), self._resp(200, None)])
+        self.assertNotIn("api_key", str(ctx.exception))
+
+    def test_bad_key_is_hard_error(self):
+        from scripts.update_tracker import RatingBlockedError
+        with self.assertRaises(RatingFetchError) as ctx:
+            self._fetch_with([self._resp(401)])
+        self.assertNotIsInstance(ctx.exception, RatingBlockedError)
+
+
 if __name__ == "__main__":
     unittest.main()

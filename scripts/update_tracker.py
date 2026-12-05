@@ -117,9 +117,49 @@ def create_http_session() -> requests.Session:
     return session
 
 
+SCRAPERAPI_ENDPOINT = "https://api.scraperapi.com/"
+
+
+def fetch_via_scraperapi(url: str, api_key: str) -> Any:
+    """Fetch through ScraperAPI, because Chess.com blocks cloud (e.g. GitHub Actions) IPs.
+
+    Tries the standard pool first (1 credit), then the residential "premium" pool
+    (10 credits). Error messages never include the request URL, which holds the key.
+    """
+    last_problem = "no attempt made"
+    for extra in ({}, {"premium": "true"}):
+        params = {"api_key": api_key, "url": url, **extra}
+        pool = "premium" if extra else "standard"
+        try:
+            with create_http_session() as session:
+                response = session.get(SCRAPERAPI_ENDPOINT, params=params, timeout=(10, 75))
+        except requests.RequestException as exc:
+            last_problem = f"{pool} pool: network error ({type(exc).__name__})"
+            continue
+        if response.status_code != 200:
+            last_problem = f"{pool} pool: HTTP {response.status_code}"
+            if response.status_code == 401:
+                raise RatingFetchError("ScraperAPI rejected the API key (check the SCRAPERAPI_KEY secret).")
+            continue
+        try:
+            return response.json()
+        except requests.exceptions.JSONDecodeError:
+            last_problem = f"{pool} pool: non-JSON response"
+            continue
+    raise RatingBlockedError(f"Chess.com could not be reached through ScraperAPI ({last_problem}).")
+
+
 def fetch_current_rating(username: str) -> tuple[int, str]:
-    """Fetch the live puzzle rating from Chess.com's public puzzle-stats endpoint."""
+    """Fetch the live puzzle rating from Chess.com's public puzzle-stats endpoint.
+
+    If SCRAPERAPI_KEY is set (as it is in GitHub Actions), the request goes through
+    ScraperAPI; otherwise it is made directly (works from a home connection).
+    """
     url = PUZZLE_STATS_URL.format(username=username)
+    api_key = os.environ.get("SCRAPERAPI_KEY", "").strip()
+    if api_key:
+        return extract_current_rating(fetch_via_scraperapi(url, api_key)), url
+
     headers = {
         **BROWSER_HEADERS,
         "Referer": PROFILE_URL.format(username=username),

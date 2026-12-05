@@ -41,6 +41,7 @@ jobs:
         id: fetch
         env:
           CHESSCOM_USERNAME: praj-bhatt
+          SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
         run: python scripts/update_tracker.py
 
       - name: Show collected rating
