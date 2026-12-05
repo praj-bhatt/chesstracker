@@ -38,12 +38,13 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Fetch current puzzle rating and update chart
+        id: fetch
         env:
           CHESSCOM_USERNAME: praj-bhatt
         run: python scripts/update_tracker.py
 
       - name: Show collected rating
-        if: success()
+        if: success() && steps.fetch.outputs.updated == 'true'
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json

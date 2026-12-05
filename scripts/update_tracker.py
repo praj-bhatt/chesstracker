@@ -40,8 +40,27 @@ PROFILE_URL = "https://www.chess.com/member/{username}/stats/puzzles?time=0"
 CSV_FIELDS = ["observed_at_utc", "observed_date", "rating", "username", "source"]
 
 
+STALE_AFTER_DAYS = 3  # tolerate this many days of blocked fetches before failing the job
+
+BROWSER_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
+
+
 class RatingFetchError(RuntimeError):
     """Raised when the current puzzle rating cannot be verified."""
+
+
+class RatingBlockedError(RatingFetchError):
+    """Chess.com refused or challenged the request (403 / non-JSON page).
+
+    Usually a temporary bot block of the CI runner's IP, not a code problem.
+    """
 
 
 def utc_now_iso() -> str:
@@ -102,20 +121,25 @@ def fetch_current_rating(username: str) -> tuple[int, str]:
     """Fetch the live puzzle rating from Chess.com's public puzzle-stats endpoint."""
     url = PUZZLE_STATS_URL.format(username=username)
     headers = {
-        "Accept": "application/json",
-        "User-Agent": "chess-puzzle-rating-tracker/1.1 (public profile tracker)",
+        **BROWSER_HEADERS,
+        "Referer": PROFILE_URL.format(username=username),
     }
     try:
         with create_http_session() as session:
             response = session.get(url, headers=headers, timeout=(10, 30))
             response.raise_for_status()
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status in (403, 429):
+            raise RatingBlockedError(f"Chess.com refused the request (HTTP {status}): {exc}") from exc
+        raise RatingFetchError(f"Could not fetch Chess.com puzzle stats after retrying: {exc}") from exc
     except requests.RequestException as exc:
         raise RatingFetchError(f"Could not fetch Chess.com puzzle stats after retrying: {exc}") from exc
 
     try:
         payload = response.json()
     except requests.exceptions.JSONDecodeError:
-        raise RatingFetchError(
+        raise RatingBlockedError(
             "Chess.com returned a non-JSON response (possibly a temporary block or endpoint change). "
             "No rating was recorded."
         ) from None
@@ -329,6 +353,25 @@ def run(username: str) -> None:
     print(f"Recorded current Chess.com puzzle rating {rating} for {username} at {timestamp}.")
 
 
+def days_since_last_sample(now: datetime | None = None) -> float | None:
+    """Age in days of the last verified sample in latest_rating.json, or None if unknown."""
+    try:
+        latest = json.loads(LATEST_PATH.read_text(encoding="utf-8"))
+        stamp = latest.get("timestamp_utc")
+        last = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return None
+    now = now or datetime.now(timezone.utc)
+    return (now - last).total_seconds() / 86400
+
+
+def set_step_output(name: str, value: str) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--username", default=os.environ.get("CHESSCOM_USERNAME", DEFAULT_USERNAME))
@@ -348,8 +391,27 @@ def main() -> int:
 
     try:
         run(username)
+        set_step_output("updated", "true")
         return 0
+    except RatingBlockedError as exc:
+        set_step_output("updated", "false")
+        age = days_since_last_sample()
+        if age is not None and age < STALE_AFTER_DAYS:
+            print(
+                f"::warning::Chess.com blocked today's fetch ({exc}). "
+                f"Last good sample is {age:.1f} days old; skipping without failing."
+            )
+            return 0
+        age_text = "unknown" if age is None else f"{age:.1f} days"
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(
+            f"Fetch has been blocked and the last good sample is {age_text} old "
+            f"(limit {STALE_AFTER_DAYS} days). The endpoint may be permanently blocked or changed.",
+            file=sys.stderr,
+        )
+        return 1
     except RatingFetchError as exc:
+        set_step_output("updated", "false")
         print(f"ERROR: {exc}", file=sys.stderr)
         print("The previous CSV/JSON/chart remain the source of truth; no rating was fabricated.", file=sys.stderr)
         return 1

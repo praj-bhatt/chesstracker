@@ -33,5 +33,47 @@ class ExtractCurrentRatingTests(unittest.TestCase):
             extract_current_rating({"statsInfo": {"stats": {"rating": 1501.7}}})
 
 
+class BlockedFetchTests(unittest.TestCase):
+    def _run_main_with(self, error, last_sample_age_days):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest import mock
+
+        from scripts import update_tracker as t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            latest = tmp / "latest_rating.json"
+            stamp = (datetime.now(timezone.utc) - timedelta(days=last_sample_age_days))
+            latest.write_text(json.dumps({"timestamp_utc": stamp.isoformat().replace("+00:00", "Z")}))
+            with mock.patch.multiple(
+                t,
+                DATA_DIR=tmp,
+                ASSETS_DIR=tmp,
+                HISTORY_PATH=tmp / "h.csv",
+                LATEST_PATH=latest,
+                CHART_PATH=tmp / "c.png",
+            ), mock.patch.object(t, "fetch_current_rating", side_effect=error), \
+                    mock.patch("sys.argv", ["update_tracker.py"]), \
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": ""}), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return t.main()
+
+    def test_recent_block_is_soft_skip(self):
+        from scripts.update_tracker import RatingBlockedError
+        self.assertEqual(self._run_main_with(RatingBlockedError("403"), 1), 0)
+
+    def test_long_block_fails(self):
+        from scripts.update_tracker import RatingBlockedError
+        self.assertEqual(self._run_main_with(RatingBlockedError("403"), 5), 1)
+
+    def test_schema_change_still_fails_immediately(self):
+        self.assertEqual(self._run_main_with(RatingFetchError("field missing"), 0.5), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
